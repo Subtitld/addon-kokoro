@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "id": "kokoro",
-  "version": "26.11.2",
+  "version": "26.11.3",
   "display_name": "Kokoro 82M (offline)",
   "summary": "Lightweight Apache-2.0 neural TTS: 54 preset voices in 9 languages, a 212 MB model, fast on the CPU. No cloning.",
   "author": "Subtitld",

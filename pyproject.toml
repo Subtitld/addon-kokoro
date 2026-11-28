@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "subtitld-addon-kokoro"
-version = "26.11.2"
+version = "26.11.3"
 description = "Subtitld add-on: text-to-speech with hexgrad's Kokoro 82M, 54 voices in nine languages"
 readme = "README.md"
 license = { text = "Apache-2.0" }
