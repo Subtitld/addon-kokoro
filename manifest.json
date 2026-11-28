@@ -3,15 +3,19 @@
   "id": "kokoro",
   "version": "26.11.2",
   "display_name": "Kokoro 82M (offline)",
-  "summary": "Lightweight Apache-2.0 neural TTS. ~80 MB model, 9 languages, 54 preset voices, no cloning.",
-  "author": "Subtitld add-on team",
+  "summary": "Lightweight Apache-2.0 neural TTS: 54 preset voices in 9 languages, a 212 MB model, fast on the CPU. No cloning.",
+  "author": "Subtitld",
   "license": "Apache-2.0 (wrapper) + Apache-2.0 (Kokoro 82M weights)",
   "executable": "bin/kokoro-addon",
   "protocol": 1,
   "startup_timeout_sec": 60,
-  "platforms": ["linux", "macos", "windows"],
+  "platforms": ["linux", "macos", "windows", "haiku"],
+  "haiku_packages": ["python3.14", "numpy_python3.14", "espeakng_loader_python3.14", "spacy_python3.14",
+                     "pydantic_core_python3.14", "regex_python3.14", "markupsafe_python3.14", "rpds_py_python3.14",
+                     "pyopenjtalk_python3.14"],
   "tasks": ["tts.synthesize"],
   "compute": "cpu",
+  "accelerators": [],
   "voice_clone": false,
   "languages": ["en-us", "en-gb", "es", "fr", "hi", "it", "ja", "pt-br", "zh-cn"],
   "voices": [
@@ -71,24 +75,13 @@
     {"id": "kokoro-pm-santa",    "language": "pt-br", "display_name": "Santa — Brazilian Portuguese male"}
   ],
   "models": [
-    {"id": "kokoro-82m", "repo": "hexgrad/Kokoro-82M", "size_mb": 82, "bundled": false}
+    {"id": "kokoro-82m", "repo": "audio-cpp/audio.cpp-gguf", "revision": "260c7cdefe0c7508190235869deae079782dd5e4", "size_mb": 202, "bundled": false}
   ],
-  "disk_required_mb": 256,
+  "disk_required_mb": 512,
   "ram_required_mb": 1024,
-  "gpu": "optional",
+  "gpu": "none",
   "config_schema": {
     "fields": [
-      {
-        "key": "device",
-        "type": "select",
-        "label": "Inference device",
-        "default": "cpu",
-        "options": [
-          {"value": "cpu",  "label": "CPU (fast — Kokoro is small)"},
-          {"value": "cuda", "label": "CUDA (NVIDIA GPU, fastest)"},
-          {"value": "mps",  "label": "MPS (Apple Silicon)"}
-        ]
-      },
       {
         "key": "speed",
         "type": "number",
@@ -97,6 +90,14 @@
         "min": 0.5,
         "max": 2.0,
         "step": 0.05
+      },
+      {
+        "key": "threads",
+        "type": "int",
+        "label": "CPU threads (0 = one per core)",
+        "default": 0,
+        "min": 0,
+        "max": 256
       }
     ]
   }

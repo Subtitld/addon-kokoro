@@ -8,3 +8,10 @@ __pycache__/
 venv/
 .DS_Store
 .build/
+release-staging-haiku/
+wheels/
+release-staging/
+*.zip
+*.zip.sha256
+report.xml
+frozen-report.xml
