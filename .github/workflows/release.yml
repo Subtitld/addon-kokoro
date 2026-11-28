@@ -1,249 +1,395 @@
 name: Release
 
-# Cuts the platform zips for the Kokoro 82M add-on, attaches them to a
-# GitHub Release, and pings the catalog repo.
+# Copyright 2026 Subtitld contributors
+# SPDX-License-Identifier: Apache-2.0
 #
-# Kokoro is the lightest of the catalog (~80 MB weights, sub-second
-# inference). Build is dominated by the PyTorch CPU wheel, not the
-# model itself.
+# test -> build (one per platform, needs: test) -> release (tags only).
+#
+# A handshake proves little here: audio.cpp and misaki's languages are only
+# loaded at the first request, so a bundle missing a library or a data file
+# starts, says hello, and fails on the user's first click. Every platform's
+# FROZEN add-on is therefore unpacked from its release zip the way Subtitld
+# installs it, runs its self-test (audio.cpp with Kokoro in, a line of each
+# kind of language turned into phonemes), downloads the model (212 MB), and
+# speaks a line in each of the nine languages and has a long one cancelled
+# through the protocol, with nothing but what is inside its own bundle,
+# before anything is published.
+#
+# Every platform builds audio.cpp's C library, with only Kokoro in, at the
+# commit tools/build_native.py pins. Linux builds in the AlmaLinux 8
+# container (tools/build_linux.sh), so the archive runs on glibc 2.28 and
+# newer; tools/check_glibc.py refuses it if any file needs more, and the
+# archive is also run on AlmaLinux 8 itself. The Haiku archive is built on
+# Haiku and attached by hand (tools/build_haiku.py).
 
 on:
   push:
     tags:
-      - "v*.*.*"
+      - 'v*'
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing tag to (re)release (e.g. v1.0.0)"
-        required: true
+      targets:
+        description: 'Platforms to build, comma-separated (linux-x86_64, macos-arm64, windows-x86_64); empty for all. Tag pushes always build all.'
+        required: false
+        default: ''
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            platform_suffix: linux-x86_64
-          - os: macos-latest
-            platform_suffix: macos-universal
-          - os: windows-latest
-            platform_suffix: windows-x86_64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+  test:
+    name: Tests
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          python-version: '3.11'
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e '.[dev]'
+
+      # The runtime is built, checked and run on each platform's frozen
+      # archive (build job).
+      - name: Test suite
+        run: >-
+          pytest -q -rs --ignore tests/test_installed.py --ignore tests/test_engine.py
+          --junitxml=report.xml
+
+      - name: Refuse skipped tests
+        run: |
+          python - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse('report.xml').getroot()
+          suites = [root] if root.tag == 'testsuite' else list(root)
+          skipped = sum(int(s.get('skipped', 0)) for s in suites)
+          tests = sum(int(s.get('tests', 0)) for s in suites)
+          print(f'{tests} tests, {skipped} skipped')
+          if skipped:
+              sys.exit('FATAL: tests were skipped; the release would ship partly untested')
+          PY
+
+  # The platforms to build. A manual run can build only some, to try a
+  # platform that cannot be built locally without paying for the others.
+  plan:
+    name: Plan
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          TARGETS: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || '' }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          platforms = [
+              {'os': 'ubuntu-22.04', 'platform_label': 'linux-x86_64', 'exe_suffix': ''},
+              # The catalog cannot tell Mac architectures apart: ship arm64, as
+              # the other add-ons do.
+              {'os': 'macos-15', 'platform_label': 'macos-arm64', 'exe_suffix': ''},
+              {'os': 'windows-2022', 'platform_label': 'windows-x86_64', 'exe_suffix': '.exe'},
+          ]
+          wanted = {t.strip() for t in os.environ['TARGETS'].split(',') if t.strip()}
+          unknown = wanted - {p['platform_label'] for p in platforms}
+          if unknown:
+              raise SystemExit(f'unknown targets: {sorted(unknown)}')
+          chosen = [p for p in platforms if not wanted or p['platform_label'] in wanted]
+          print('matrix=' + json.dumps({'include': chosen}))
+          PY
+
+  build:
+    name: Build ${{ matrix.platform_label }}
+    needs: [test, plan]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+
+    steps:
+      - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
 
-      - name: Resolve version
-        id: ver
+      # Linux: the container builds the runtime, the bundle and the archive,
+      # and checks the archive's glibc floor; the steps after it only check them.
+      - name: Build in the AlmaLinux 8 container
+        if: matrix.platform_label == 'linux-x86_64'
         shell: bash
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          VERSION="${TAG#v}"
-          MANIFEST_VERSION=$(python -c "import json; print(json.load(open('manifest.json'))['version'])")
-          if [ "$VERSION" != "$MANIFEST_VERSION" ]; then
-            echo "::error::tag $TAG implies version $VERSION but manifest.json declares $MANIFEST_VERSION"
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          tools/build_linux.sh
+          version=$(python -c "import json; print(json.load(open('manifest.json'))['version'])")
+          echo "ARCHIVE_NAME=kokoro-${version}-linux-x86_64.zip" >> "$GITHUB_ENV"
+          pip install -q pytest
 
       - name: Install build deps
+        if: matrix.platform_label != 'linux-x86_64'
         shell: bash
         run: |
+          set -euo pipefail
           python -m pip install --upgrade pip
-          pip install pyinstaller
-          pip install torch --extra-index-url https://download.pytorch.org/whl/cpu
-          # `kokoro[en,ja,zh,hi]` pulls misaki + the per-language G2P
-          # extras. Without the extras, KPipeline refuses to build for
-          # ja/zh/hi at runtime — and we want the smoke test to validate
-          # that path (manifest declares those langs).
-          # The language extras are misaki's, not kokoro's: `kokoro[ja,zh]`
-          # installed none of them, so Japanese and Chinese never worked up
-          # to 26.11.1. Japanese uses unidic-lite (bundled, ~50 MB) instead
-          # of unidic, which needs a separate 500+ MB download.
-          pip install kokoro "misaki[en,zh]" fugashi jaconv mojimoji pyopenjtalk unidic-lite
-          # Pin transformers below the 4.55 line. The 4.55+ refactor for
-          # Mixture-of-Experts dispatch added two pieces that are hostile
-          # to PyInstaller bundles:
-          #
-          #   1. `_can_set_experts_implementation` in modeling_utils.py
-          #      runs `open(inspect.getfile(cls))` on every model class
-          #      in the MRO at __init__ time. PyInstaller ships bytecode,
-          #      not .py source, so the open() raises FileNotFoundError
-          #      even for non-MoE models like Kokoro's Albert backbone.
-          #   2. `audio_utils.py` does
-          #      `version.parse(importlib.metadata.version("torchcodec"))`
-          #      at module-load time without a try/except, exploding the
-          #      entire transformers import chain when torchcodec is not
-          #      installed.
-          #
-          # Kokoro doesn't use MoE, doesn't need bleeding-edge transformers.
-          # 4.40 is the floor (`isin_mps_friendly` came in then), 4.55 is
-          # where the breakage starts.
-          pip install --upgrade "transformers>=4.40,<4.55"
-          # spaCy's English model, for misaki's English G2P. Bundled: without
-          # it spaCy downloads it at runtime with `sys.executable -m pip`,
-          # which in a frozen add-on is the add-on itself (1.0.6 hung on its
-          # first English line). 3.8.0 is the model for spaCy 3.8.
-          pip install "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl#sha256=1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85"
+          pip install -e '.[build,dev]'
+          python -c "from importlib.metadata import version as v; import platform, ssl; print('python', platform.python_version(), '| pyinstaller', v('pyinstaller'), '|', ssl.OPENSSL_VERSION)"
 
-      - name: Keep a full pkg_resources
+      # Visual Studio's C++ tools (Windows) and the Xcode command-line tools
+      # (macOS) come with the runners, as do CMake and git.
+      - name: Build the runtime
+        if: matrix.platform_label != 'linux-x86_64'
         shell: bash
         run: |
-          # torch pulls setuptools 84, whose pkg_resources lacks NullProvider;
-          # PyInstaller's pkg_resources runtime hook then kills the frozen
-          # add-on at start (seen on macOS). torch needs >= 77.
-          pip install "setuptools>=77,<81"
+          python tools/build_native.py
+          pytest -q -m 'not weights' tests/test_engine.py
 
-      - name: Build add-on bundle
-        run: pyinstaller kokoro-addon.spec --distpath dist/
+      - name: Build bundle
+        if: matrix.platform_label != 'linux-x86_64'
+        shell: bash
+        run: pyinstaller pyinstaller.spec --noconfirm
 
-      - name: Smoke test frozen binary (hello frame)
+      # Fails the build when a native file in the bundle has no notice.
+      - name: Assemble third-party licences
+        if: matrix.platform_label != 'linux-x86_64'
+        shell: bash
+        run: python tools/assemble_licences.py --bundle dist/kokoro-addon --out release-staging/THIRD_PARTY_LICENSES
+
+      - name: Stage archive
+        if: matrix.platform_label != 'linux-x86_64'
         shell: bash
         run: |
-          set -e
-          BIN_DIR="dist/kokoro-addon"
-          BIN_NAME="kokoro-addon"
-          if [ "$RUNNER_OS" = "Windows" ]; then BIN_NAME="${BIN_NAME}.exe"; fi
-          BIN="$BIN_DIR/$BIN_NAME"
-          # Drive the binary from Python rather than the shell pipeline:
-          # macOS runners don't have GNU `timeout` on PATH, and Python's
-          # threading.Timer watchdog is portable across all three OS
-          # runners. The wrapper writes its hello frame immediately on
-          # startup; one line + EOF on stdin makes it exit cleanly.
-          python - "$BIN" <<'PY'
-          import json, subprocess, sys, threading
-          proc = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True)
-          def watchdog():
-              try: proc.kill()
-              except Exception: pass
-          timer = threading.Timer(30.0, watchdog); timer.start()
-          try:
-              proc.stdin.close()
-              line = proc.stdout.readline()
-          finally:
-              timer.cancel()
-              try: proc.terminate()
-              except Exception: pass
-              try: proc.wait(timeout=10)
-              except Exception:
-                  try: proc.kill()
-                  except Exception: pass
-          print('frame:', (line or '').strip())
-          if not line:
-              print(proc.stderr.read()[-4000:])
-              sys.exit('no hello frame received within 30 s')
-          frame = json.loads(line)
-          assert frame.get('type') == 'hello', frame
-          assert frame.get('addon') == 'kokoro', frame
-          caps = frame.get('capabilities') or []
-          assert any(c.get('task') == 'tts.synthesize' for c in caps), caps
+          set -euo pipefail
+          version=$(python -c "import json; print(json.load(open('manifest.json'))['version'])")
+          mkdir -p release-staging/bin
+          cp -R dist/kokoro-addon/. release-staging/bin/
+          cp LICENSE README.md release-staging/
+          # The host resolves `executable` verbatim (manifest dir / path) and
+          # never appends `.exe`, so the Windows archive names the real file.
+          python - "${{ matrix.exe_suffix }}" <<'PY'
+          import json, sys
+          suffix = sys.argv[1]
+          manifest = json.load(open('manifest.json', encoding='utf-8'))
+          manifest['executable'] += suffix
+          with open('release-staging/manifest.json', 'w', encoding='utf-8') as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+              f.write('\n')
+          print('executable:', manifest['executable'])
+          PY
+          test -f "release-staging/bin/kokoro-addon${{ matrix.exe_suffix }}"
+          archive="kokoro-${version}-${{ matrix.platform_label }}.zip"
+          python tools/make_archive.py release-staging "$archive"
+          echo "ARCHIVE_NAME=$archive" >> "$GITHUB_ENV"
+
+      - name: Report sizes
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          def tree_size(path):
+              total = 0
+              for d, _, files in os.walk(path):
+                  for f in files:
+                      p = os.path.join(d, f)
+                      if not os.path.islink(p):
+                          total += os.path.getsize(p)
+              return total
+          onedir = tree_size('dist/kokoro-addon')
+          archive = os.path.getsize(os.environ['ARCHIVE_NAME'])
+          line = (f"{os.environ['ARCHIVE_NAME']}: onedir {onedir:,} bytes "
+                  f"({onedir / 2**20:.1f} MiB), archive {archive:,} bytes ({archive / 2**20:.1f} MiB)")
+          print(line)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+              f.write(line + '\n')
           PY
 
-      - name: Speak real lines with the frozen binary
+      - name: Show library linkage
         shell: bash
         run: |
-          BIN="dist/kokoro-addon/kokoro-addon"
-          if [ "$RUNNER_OS" = "Windows" ]; then BIN="${BIN}.exe"; fi
-          python tools/smoke_synth.py "$BIN"
+          cd release-staging/bin/_internal/audiocpp
+          ls -la
+          case "$RUNNER_OS" in
+            Linux) ldd libaudiocpp.so.0 || true ;;
+            macOS) otool -L libaudiocpp.0.dylib || true; codesign -dv libaudiocpp.0.dylib 2>&1 || true ;;
+          esac
+          "../../kokoro-addon${{ matrix.exe_suffix }}" --self-test
 
-      - name: Pack zip
-        id: pack
+      # Exactly what Subtitld's installer does: ZipFile.extractall (no
+      # symlinks, no permission bits), then chmod +x on the executable only.
+      - name: Install the archive like the host
         shell: bash
         run: |
-          set -e
-          VERSION="${{ steps.ver.outputs.version }}"
-          PLAT="${{ matrix.platform_suffix }}"
-          ZIP_NAME="kokoro-${VERSION}-${PLAT}.zip"
-          STAGE="$RUNNER_TEMP/stage"
-          mkdir -p "$STAGE/bin"
-          cp -r dist/kokoro-addon/* "$STAGE/bin/"
-          cp manifest.json LICENSE README.md "$STAGE/"
-          # Use Python's shutil.make_archive — Windows runner's Git Bash
-          # doesn't ship `zip`. Python is on PATH via setup-python@v5.
-          python - "$STAGE" "$GITHUB_WORKSPACE/${ZIP_NAME%.zip}" <<'PY'
-          import shutil, sys
-          shutil.make_archive(sys.argv[2], 'zip', sys.argv[1])
+          python - "${{ runner.temp }}/installed" <<'PY'
+          import json, os, sys, zipfile
+          dest = sys.argv[1]
+          with zipfile.ZipFile(os.environ['ARCHIVE_NAME']) as zf:
+              zf.extractall(dest)
+              exe = os.path.join(dest, json.loads(zf.read('manifest.json'))['executable'])
+          os.chmod(exe, os.stat(exe).st_mode | 0o111)
+          print('installed', exe)
           PY
-          echo "zip_path=$GITHUB_WORKSPACE/$ZIP_NAME" >> "$GITHUB_OUTPUT"
-          echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Compute sha256 sidecar
+      - name: Prove the installed add-on speaks
+        timeout-minutes: 30
+        shell: bash
+        env:
+          # Absolute: Popen resolves a relative executable against the current
+          # directory, not the cwd= it is handed.
+          KOKORO_TEST_BINARY: ${{ runner.temp }}/installed/bin/kokoro-addon${{ matrix.exe_suffix }}
+          KOKORO_TEST_MODELS_DIR: ${{ runner.temp }}/models
+        run: |
+          set -euo pipefail
+          mkdir -p "$KOKORO_TEST_MODELS_DIR"
+          pytest -v -rs tests/test_installed.py --junitxml=frozen-report.xml
+          python - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse('frozen-report.xml').getroot()
+          suites = [root] if root.tag == 'testsuite' else list(root)
+          skipped = sum(int(s.get('skipped', 0)) for s in suites)
+          if skipped:
+              sys.exit(f'FATAL: {skipped} installed-binary test(s) skipped')
+          PY
+
+      # The runner has glibc 2.35. The same tests, on the oldest glibc the
+      # add-on supports, with the model the step above downloaded.
+      - name: Prove the archive on AlmaLinux 8 (glibc 2.28)
+        if: matrix.platform_label == 'linux-x86_64'
+        timeout-minutes: 30
+        shell: bash
+        env:
+          KOKORO_TEST_MODELS_DIR: ${{ runner.temp }}/models
+        run: tools/test_archive.sh almalinux:8 "$ARCHIVE_NAME"
+
+      - name: Assert the archive is complete
+        shell: bash
+        env:
+          EXE_SUFFIX: ${{ matrix.exe_suffix }}
+          PLATFORM_LABEL: ${{ matrix.platform_label }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, os, runpy, sys, zipfile
+          name = os.environ['ARCHIVE_NAME']
+          suffix = os.environ['EXE_SUFFIX']
+          label = os.environ['PLATFORM_LABEL']
+          zf = zipfile.ZipFile(name)
+          names = set(zf.namelist())
+          manifest = json.loads(zf.read('manifest.json'))
+          repo_manifest = json.load(open('manifest.json', encoding='utf-8'))
+          problems = []
+          if manifest['version'] != repo_manifest['version']:
+              problems.append('manifest version mismatch')
+          if manifest['executable'] != f'bin/kokoro-addon{suffix}':
+              problems.append(f"executable is {manifest['executable']!r}")
+          native = json.load(open('build/assets/native.json', encoding='utf-8'))
+          entry = {'linux-x86_64': 'audiocpp/libaudiocpp.so.0', 'macos-arm64': 'audiocpp/libaudiocpp.0.dylib',
+                   'windows-x86_64': 'audiocpp/audiocpp.dll'}[label]
+          if native['entry'] != entry:
+              problems.append(f"build/assets holds {native['entry']}, not {entry}")
+          programs = [f'bin/_internal/{name}' for name in [*native['files'], 'native.json']]
+          required = ['manifest.json', 'LICENSE', 'README.md', manifest['executable'], *programs,
+                      'THIRD_PARTY_LICENSES/README.md',
+                      'THIRD_PARTY_LICENSES/audiocpp/LICENSE',
+                      'THIRD_PARTY_LICENSES/audiocpp/third_party/ggml/LICENSE',
+                      'THIRD_PARTY_LICENSES/models/README.md',
+                      'THIRD_PARTY_LICENSES/models/Apache-2.0.txt',
+                      'THIRD_PARTY_LICENSES/espeak-ng/COPYING',
+                      'THIRD_PARTY_LICENSES/kokoro/LICENSE',
+                      'THIRD_PARTY_LICENSES/python-packages/misaki/misaki-0.9.4.dist-info__licenses__LICENSE',
+                      'THIRD_PARTY_LICENSES/python/LICENSE.txt',
+                      'THIRD_PARTY_LICENSES/pyinstaller/COPYING.txt']
+          problems += [f'missing {r}' for r in required if r not in names]
+          # Copied in after PyInstaller's COLLECT, so they must be the built
+          # files byte for byte.
+          for program in programs:
+              if program in names:
+                  with open('build/assets/' + program.removeprefix('bin/_internal/'), 'rb') as f:
+                      if zf.read(program) != f.read():
+                          problems.append(f'{program} differs from the built library')
+          # No model files in the archive: they are the user's download.
+          heavy = [n for n in names if n.endswith('.gguf')]
+          if heavy:
+              problems.append(f'model files in the archive: {heavy}')
+          if problems:
+              sys.exit('FATAL: ' + '; '.join(problems))
+          print(f'{name}: {len(names)} entries, all required files present')
+          PY
+
+      - name: Checksum
         shell: bash
         run: |
-          ZIP="${{ steps.pack.outputs.zip_path }}"
-          if command -v sha256sum >/dev/null; then
-            sha256sum "$(basename "$ZIP")" > "${ZIP}.sha256"
-          else
-            shasum -a 256 "$(basename "$ZIP")" > "${ZIP}.sha256"
-          fi
-          cat "${ZIP}.sha256"
+          python -c "import hashlib,os;p=os.environ['ARCHIVE_NAME'];print(hashlib.sha256(open(p,'rb').read()).hexdigest())" > "${ARCHIVE_NAME}.sha256"
+          cat "${ARCHIVE_NAME}.sha256"
 
-      - name: Upload as workflow artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: zip-${{ matrix.platform_suffix }}
+          name: ${{ matrix.platform_label }}
           path: |
-            ${{ steps.pack.outputs.zip_path }}
-            ${{ steps.pack.outputs.zip_path }}.sha256
+            ${{ env.ARCHIVE_NAME }}
+            ${{ env.ARCHIVE_NAME }}.sha256
+          if-no-files-found: error
 
   release:
+    name: Publish GitHub Release
     needs: build
-    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts/
-
-      - name: Resolve tag
-        id: tagref
+          path: artefacts
+      - name: Flatten
         shell: bash
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Create or update release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -e
-          TAG="${{ steps.tagref.outputs.tag }}"
-          mapfile -t ASSETS < <(find artifacts -type f \( -name '*.zip' -o -name '*.sha256' \))
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
-          else
-            gh release create "$TAG" \
-              --title "$TAG" \
-              --notes "Automated release for kokoro $TAG." \
-              "${ASSETS[@]}"
+          set -euo pipefail
+          version=$(python3 -c "import json; print(json.load(open('manifest.json'))['version'])")
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "FATAL: tag ${GITHUB_REF_NAME} does not match manifest version ${version}"
+            exit 1
           fi
+          mkdir -p release-files
+          find artefacts -type f -name 'kokoro-*' -print -exec cp {} release-files/ \;
+          ls -lah release-files
+          # Every advertised platform must be present, each with its sidecar,
+          # or the catalog refuses the release.
+          for label in linux-x86_64 macos-arm64 windows-x86_64; do
+            test -f "release-files/kokoro-${version}-${label}.zip"
+            test -f "release-files/kokoro-${version}-${label}.zip.sha256"
+          done
+      # The notes are the tag's message when the tag is annotated, otherwise
+      # the tagged commit's message, without its subject line and trailers.
+      - name: Release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          if [ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}")" = tag ]; then
+            git tag -l --format='%(contents:body)' "${GITHUB_REF_NAME}" > release-notes.md
+          else
+            git log -1 --format=%b "${GITHUB_SHA}" | sed -E '/^(Co-authored-by|Signed-off-by): /Id' > release-notes.md
+          fi
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "FATAL: the tag and its commit carry no release notes"
+            exit 1
+          fi
+          cat release-notes.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body_path: release-notes.md
 
-      - name: Trigger Subtitld catalog rebuild
+      # The catalog also rebuilds every six hours; this only makes it immediate.
+      - name: Trigger catalog rebuild
         env:
           GH_TOKEN: ${{ secrets.SUBTITLD_BOT_TOKEN }}
-        shell: bash
         run: |
           if [ -z "${GH_TOKEN}" ]; then
-            echo "::warning::SUBTITLD_BOT_TOKEN not set — catalog rebuild skipped (cron will pick this up within 6 h)"
+            echo "::notice::SUBTITLD_BOT_TOKEN is not set; the catalog picks this release up on its next scheduled rebuild."
             exit 0
           fi
-          gh api repos/Subtitld/addons-catalog/dispatches \
-            -f event_type=catalog-rebuild \
-            -F client_payload[addon]=kokoro \
-            -F client_payload[tag]="${{ steps.tagref.outputs.tag }}"
+          gh api repos/Subtitld/addons-catalog/dispatches -f event_type=catalog-rebuild

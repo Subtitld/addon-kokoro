@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "subtitld-addon-kokoro"
+version = "26.11.2"
+description = "Subtitld add-on: text-to-speech with hexgrad's Kokoro 82M, 54 voices in nine languages"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Subtitld", email = "jbopen@gmail.com" }]
+requires-python = ">=3.10"
+
+# Speech is audio.cpp, built by tools/build_native.py into build/assets/ and
+# loaded with ctypes. The text side is misaki, the G2P Kokoro was trained
+# with. Its language extras are listed here by hand: misaki[en] also pulls
+# spacy-curated-transformers, and with it torch, which only its transformer
+# English model needs; the add-on uses spaCy's small one. Japanese takes
+# unidic-lite rather than misaki[ja]'s unidic, a separate 500+ MB download.
+dependencies = [
+    "misaki==0.9.4",
+    # English
+    "spacy>=3.8,<3.9",
+    "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl#sha256=1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85",
+    "num2words",
+    "phonemizer-fork",
+    "espeakng-loader",
+    # Japanese
+    "fugashi",
+    "unidic-lite",
+    "jaconv",
+    "mojimoji",
+    "pyopenjtalk",
+    # Chinese
+    "jieba",
+    "pypinyin",
+    "pypinyin-dict",
+    "cn2an",
+    "ordered-set",
+]
+
+[project.optional-dependencies]
+build = ["pyinstaller>=6.10"]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+kokoro-addon = "kokoro_addon.__main__:main"
+
+[tool.setuptools]
+packages = ["kokoro_addon"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["weights: needs the 212 MB Kokoro model, named by KOKORO_TEST_MODEL (local runs only)"]
